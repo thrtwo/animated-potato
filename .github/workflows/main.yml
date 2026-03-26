@@ -1,0 +1,96 @@
+name: AnyDesk Auto Restart Setup
+
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  run-anydesk:
+    runs-on: windows-latest
+
+    steps:
+      - name: 1. Install & Connect Tailscale
+        shell: powershell
+        run: |
+          $tsUrl = "https://pkgs.tailscale.com/stable/tailscale-setup-1.92.3-amd64.msi"
+          $installerPath = "$env:TEMP\tailscale.msi"
+          Invoke-WebRequest -Uri $tsUrl -OutFile $installerPath
+          Start-Process msiexec.exe -ArgumentList "/i", "`"$installerPath`"", "/quiet", "/norestart" -Wait
+
+          & "$env:ProgramFiles\Tailscale\tailscale.exe" up --authkey=${{ secrets.TAILSCALE_AUTHKEY }} --hostname=gh-runner-${{ github.run_id }}
+
+          $tsIP = & "$env:ProgramFiles\Tailscale\tailscale.exe" ip -4
+          "TAILSCALE_IP=$tsIP" | Out-File -Append $env:GITHUB_ENV
+
+      - name: 2. Install & Setup AnyDesk
+        shell: cmd
+        run: |
+          echo Downloading AnyDesk...
+          powershell -Command "Invoke-WebRequest -Uri 'https://download.anydesk.com/AnyDesk.exe' -OutFile 'AnyDesk.exe'"
+
+          echo Installing AnyDesk...
+          AnyDesk.exe --install "C:\AnyDesk" --start-with-win --silent
+
+          timeout /t 20
+
+          set "adPath=C:\AnyDesk\AnyDesk.exe"
+
+          if not exist "%adPath%" (
+              echo ERROR: AnyDesk not installed
+              exit 1
+          )
+
+          :START
+          start "" "%adPath%" --start
+          timeout /t 10
+
+          for /f "delims=" %%i in ('"%adPath%" --get-id') do set ID=%%i
+
+          if "%ID%"=="" goto RETRY
+          if "%ID%"=="0" goto RETRY
+
+          echo ID FOUND: %ID%
+
+          echo MR.English2008 | "%adPath%" --set-password _full_access
+
+          echo ANYDESK_ID=%ID% >> %GITHUB_ENV%
+          goto DONE
+
+          :RETRY
+          taskkill /f /im anydesk.exe >nul 2>&1
+          goto START
+
+          :DONE
+
+      - name: 3. Keep Alive + Auto Restart
+        shell: powershell
+        run: |
+          $endTime = (Get-Date).AddMinutes(350)
+
+          Write-Host "==============================="
+          Write-Host "ANYDESK READY"
+          Write-Host "ID: $env:ANYDESK_ID"
+          Write-Host "User: runneradmin"
+          Write-Host "Password: MR.English2008"
+          Write-Host "==============================="
+
+          while ((Get-Date) -lt $endTime) {
+              Write-Host "Online | $(Get-Date)"
+              Start-Sleep -Seconds 300
+          }
+
+          Write-Host "Restarting workflow..."
+
+          Invoke-RestMethod `
+            -Method Post `
+            -Uri "https://api.github.com/repos/${{ github.repository }}/actions/workflows/${{ github.workflow }}/dispatches" `
+            -Headers @{
+              Authorization = "Bearer $env:GITHUB_TOKEN"
+              Accept = "application/vnd.github+json"
+            } `
+            -Body (@{
+              ref = "main"
+            } | ConvertTo-Json)
